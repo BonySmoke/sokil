@@ -7,6 +7,7 @@ CVAT_USERNAME, CVAT_PASSWORD.
 
 import logging
 import os
+import shutil
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
@@ -15,8 +16,15 @@ import cv2
 import numpy as np
 from dotenv import load_dotenv
 
+from ..dataset.splits import SUBSET_SPLITS
 from .config import MODEL_SPECS, ModelKind
-from .frames import extract_court_frame, extract_frames, load_undistorter
+from .frames import (
+    extract_court_frame,
+    extract_frames,
+    frame_list_boxes,
+    list_frames,
+    load_undistorter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -312,7 +320,7 @@ def _pre_annotate_shapes(
 
 
 def create_cvat_task(
-    video_path: Path,
+    video_path: Path | None,
     kind: ModelKind,
     every_n_frames: int = 30,
     camera_intrinsics_path: str | None = None,
@@ -320,18 +328,65 @@ def create_cvat_task(
     pre_annotate_model_path: str | None = None,
     project_name: str | None = None,
     median_frame: bool = True,
+    frames_dir: Path | None = None,
+    frame_list: Path | None = None,
+    task_name: str | None = None,
+    subset: str | None = None,
 ) -> int:
     """
-    Extract frames from the video and create a CVAT task for them inside the
-    model's project (labels are defined on the project, not the task).
+    Create a CVAT task inside the model's project (labels are defined on the
+    project, not the task), from either:
+
+    * a video, from which frames are extracted, or
+    * frames_dir, a folder of frames that were already extracted (narrowed to
+      frame_list when given; see list_frames). They are uploaded as they are,
+      so undistortion and frame skipping do not apply.
+
+    Frames are uploaded from one flat folder: export reads a clip id from a
+    frame's parent folder before its <clip>_<frame> name, so nested folders
+    would make the folder name the clip.
+
+    A frame list with x1, y1, x2, y2 columns pre-annotates those boxes (see
+    frame_list_boxes); a pre-annotation model, if also given, fills only the
+    frames the list leaves without one. subset sets the task's Subset (Train,
+    Validation, Test), which export uses to split the dataset.
     """
     from cvat_sdk import models
 
+    if (video_path is None) == (frames_dir is None):
+        raise ValueError("Pass exactly one of a video or a frames directory")
+
+    if frames_dir is not None and (camera_intrinsics_path or camera_dist_path):
+        raise ValueError(
+            "Undistortion applies to frames extracted from a video, not to a "
+            "frames directory"
+        )
+    if frame_list is not None and frames_dir is None:
+        raise ValueError("A frame list needs a frames directory")
+    if subset is not None and subset.strip().lower() not in SUBSET_SPLITS:
+        raise ValueError(
+            f"Unknown subset {subset!r}: use one of {', '.join(SUBSET_SPLITS)}"
+        )
+    if kind != ModelKind.SHUTTLE and frame_list and frame_list_boxes(frame_list):
+        raise ValueError("Frame-list boxes are only for the shuttle model")
+
     spec = MODEL_SPECS[kind]
     undistorter = load_undistorter(camera_intrinsics_path, camera_dist_path)
+    source = video_path if video_path is not None else frames_dir
+    name = task_name or f"{kind.value}-{source.stem}"
 
     with tempfile.TemporaryDirectory() as staging:
-        if kind == ModelKind.COURT_KEYPOINTS:
+        if frames_dir is not None:
+            frame_paths = []
+            for path in list_frames(frames_dir, frame_list):
+                staged = Path(staging) / path.name
+                shutil.copy2(path, staged)
+                frame_paths.append(staged)
+            # CVAT numbers frames in name order (sorting_method below), and
+            # pre-annotation addresses frames by that number
+            frame_paths.sort(key=lambda p: p.name)
+            logger.info("Staged %d frames from %s", len(frame_paths), frames_dir)
+        elif kind == ModelKind.COURT_KEYPOINTS:
             frame_paths = [
                 extract_court_frame(
                     video_path, Path(staging), undistorter, median=median_frame
@@ -343,7 +398,7 @@ def create_cvat_task(
             )
 
         if not frame_paths:
-            raise ValueError(f"No frames extracted from {video_path}")
+            raise ValueError(f"No frames extracted from {source}")
 
         with make_cvat_client() as client:
             project = get_or_create_project(
@@ -355,8 +410,9 @@ def create_cvat_task(
 
             task = client.tasks.create_from_data(
                 spec=models.TaskWriteRequest(
-                    name=f"{kind.value}-{video_path.stem}",
+                    name=name,
                     project_id=project.id,
+                    **({"subset": subset} if subset else {}),
                 ),
                 resources=frame_paths,
                 data_params={
@@ -371,20 +427,37 @@ def create_cvat_task(
                 project.name,
             )
 
+            list_boxes = frame_list_boxes(frame_list) if frame_list else {}
             if pre_annotate_model_path and kind == ModelKind.COURT_KEYPOINTS:
                 logger.warning(
                     "Pre-annotating court keypoints is not supported yet; "
                     "the task was created empty"
                 )
-            elif pre_annotate_model_path:
+            elif pre_annotate_model_path or list_boxes:
                 labels = task.get_labels()
                 label_id = next(
                     (label.id for label in labels if label.name == spec.label),
                     labels[0].id,
                 )
-                shapes = _pre_annotate_shapes(
-                    frame_paths, pre_annotate_model_path, kind, label_id
-                )
+                shapes = [
+                    models.LabeledShapeRequest(
+                        type=models.ShapeType("rectangle"),
+                        frame=frame_number,
+                        label_id=label_id,
+                        points=list(list_boxes[path.name]),
+                    )
+                    for frame_number, path in enumerate(frame_paths)
+                    if path.name in list_boxes
+                ]
+                if pre_annotate_model_path:
+                    boxed = {shape.frame for shape in shapes}
+                    shapes += [
+                        shape
+                        for shape in _pre_annotate_shapes(
+                            frame_paths, pre_annotate_model_path, kind, label_id
+                        )
+                        if shape.frame not in boxed
+                    ]
                 if shapes:
                     task.update_annotations(
                         models.PatchedLabeledDataRequest(shapes=shapes)

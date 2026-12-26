@@ -676,7 +676,6 @@ def calibrate_compute(
 
 @app.command()
 def create_cvat_task(
-    video_path: Annotated[str, typer.Option(help="The path to the video to annotate")],
     model: Annotated[
         str,
         typer.Option(
@@ -717,10 +716,39 @@ def create_cvat_task(
             help="CVAT project to create the task in (defaults per model; created if missing)"
         ),
     ] = None,
+    video_path: Annotated[
+        str | None, typer.Option(help="The path to the video to annotate")
+    ] = None,
+    frames_dir: Annotated[
+        str | None,
+        typer.Option(
+            help="A folder of already-extracted frames to annotate, instead of "
+            "a video. Frames should be named <clip>_<frame>.jpg"
+        ),
+    ] = None,
+    frame_list: Annotated[
+        str | None,
+        typer.Option(
+            help="With --frames-dir: a CSV whose 'image' column lists the "
+            "frames to use, relative to --frames-dir (e.g. selection.csv). "
+            "Shuttle only: x1, y1, x2, y2 columns pre-annotate draft boxes"
+        ),
+    ] = None,
+    task_name: Annotated[
+        str | None,
+        typer.Option(help="Task name (default: <model>-<video or folder name>)"),
+    ] = None,
+    subset: Annotated[
+        str | None,
+        typer.Option(
+            help="The task's Subset — Train, Validation or Test — which "
+            "export uses to place its clips"
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable debug logging")] = False,
 ):
     """
-    Extract frames from a video and create a CVAT annotation task.
+    Create a CVAT annotation task from a video or a folder of frames.
     """
     from pathlib import Path
 
@@ -728,8 +756,15 @@ def create_cvat_task(
 
     configure_logging(verbose)
 
+    if (video_path is None) == (frames_dir is None):
+        raise typer.BadParameter("Pass exactly one of --video-path or --frames-dir")
+
     task_id = create_cvat_task(
-        video_path=Path(video_path),
+        video_path=Path(video_path) if video_path else None,
+        frames_dir=Path(frames_dir) if frames_dir else None,
+        frame_list=Path(frame_list) if frame_list else None,
+        task_name=task_name,
+        subset=subset,
         kind=ModelKind(model),
         every_n_frames=every_n_frames,
         median_frame=median_frame,
