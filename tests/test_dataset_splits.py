@@ -91,6 +91,14 @@ class TestModeCoverage:
 
         assert any("never tested" in w and "top_corridor" in w for w in warnings)
 
+    def test_a_blank_mode_from_clips_csv_is_ignored(self):
+        # pandas reads an empty camera_mode cell as NaN, which must not crash
+        # the sort or count as a mode.
+        splits = {"train": ["a", "c"], "valid": [], "test": ["b"]}
+        modes = {"a": "left_corridor", "b": "left_corridor", "c": float("nan")}
+
+        assert mode_coverage(splits, modes) == []
+
     def test_a_clip_with_no_known_mode_claims_no_mode(self):
         # The test clip's mode is unknown, so it cannot be said to extrapolate
         # to anything; the train mode being untested is still true and said.

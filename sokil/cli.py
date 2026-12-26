@@ -1378,7 +1378,15 @@ def evaluate(
     court_points = dataset.read("court_points")
     tracks = dataset.read("tracks")
 
-    wanted_clips = _clips_to_evaluate(dataset, events, tracks, split)
+    wanted_clips = _clips_to_evaluate(
+        dataset,
+        events,
+        tracks,
+        split,
+        need_tracks="manual" in wanted_configurations,
+        clips=clips,
+        court_points=court_points,
+    )
     hit_config = HitDetectionConfig()
 
     # The models declare the frames they were trained on, so that is what they
@@ -1489,17 +1497,26 @@ def _only_dataset_clips(rows: list[dict], known, named_tasks: bool) -> list[dict
     return kept
 
 
-def _clips_to_evaluate(dataset, events, tracks, split: str) -> list[str]:
-    """Report which clips can be measured, and stop if none can."""
+def _clips_to_evaluate(dataset, events, tracks, split: str, **filters) -> list[str]:
+    """Report which clips can be measured and which are left out, and stop if none can."""
     from sokil.evaluation.run import SplitUnavailable, clips_to_measure
 
     try:
-        return clips_to_measure(dataset, events, tracks, split)
+        wanted, skipped = clips_to_measure(dataset, events, tracks, split, **filters)
     except SplitUnavailable as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=1) from None
     except ValueError as error:
         raise typer.BadParameter(str(error)) from None
+
+    for reason, clip_ids in skipped.items():
+        typer.echo(
+            f"Skipping {len(clip_ids)} clip(s) with {reason}: {', '.join(clip_ids)}",
+            err=True,
+        )
+    typer.echo(f"Measuring {len(wanted)} clip(s)")
+
+    return wanted
 
 
 # Widest a clip's name may be in the table before its middle is stripped.
@@ -1614,8 +1631,7 @@ def _trim_clip(clip_id: str) -> str:
     """A clip id without the parts every clip shares."""
     import re
 
-    trimmed = re.sub(r"(-merged)*-cut-merged-\d+$", "", clip_id)
-    return trimmed.removeprefix("volan_leva_")
+    return re.sub(r"(-merged)*-cut-merged-\d+$", "", clip_id)
 
 
 def _short_clip(clip_id: str, width: int) -> str:
