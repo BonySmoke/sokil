@@ -13,7 +13,13 @@ import numpy as np
 from rich.progress import Progress
 
 from .frame import ShuttleTrack
-from .models import HailoShuttleDetector, Model, ShuttleDetector, is_hailo_model
+from .models import (
+    HailoShuttleDetector,
+    Model,
+    ShuttleDetector,
+    StackedShuttleDetector,
+    is_hailo_model,
+)
 from .shuttle import DirectionTracker, estimate_cork_position
 from .util import laplacian_blur_metric, signed_angle_change
 from .video import VideoSource
@@ -37,6 +43,13 @@ class TrackerConfig:
     # On a Pi with a Hailo-8, 16 gave ~120 fps detection against ~93 at 2; an
     # offline review loses nothing by holding 16 frames (133 ms) back.
     batch_size: int = 16
+    # time between the frames of a three-frame stack, for a detector trained
+    # on stacks (see sokil.motion); 0 is a single-frame detector. Read from
+    # the weights by the commands, not chosen.
+    frame_spacing_ms: float = 0.0
+    # the spacings the detector was trained on, to warn about a video whose
+    # frame rate cannot reach them
+    frame_spacing_range_ms: tuple[float, float] | None = None
 
 
 class ShuttleTracker:
@@ -128,6 +141,12 @@ class ShuttleTracker:
             in decode order.
         """
         logger.info("Preprocessing %s", source.describe())
+
+        # A detector that stacks frames turns its spacing into a frame gap at
+        # this video's rate.
+        set_fps = getattr(self.detector, "set_fps", None)
+        if set_fps is not None:
+            set_fps(source.fps)
 
         kalman = self._new_kalman()
         direction_tracker = DirectionTracker(alpha=self.config.ema_alpha)
@@ -246,6 +265,19 @@ def shuttle_detector(
     model_path: str, config: TrackerConfig, imgsz: int = 640
 ) -> ShuttleDetector:
     """The detector for a model path: HailoRT for a HEF, Ultralytics otherwise."""
+    if config.frame_spacing_ms:
+        if is_hailo_model(model_path):
+            raise NotImplementedError("Three-frame stacks do not run on a Hailo yet")
+
+        return StackedShuttleDetector(
+            model_path,
+            frame_spacing_ms=config.frame_spacing_ms,
+            train_range_ms=config.frame_spacing_range_ms,
+            confidence=config.confidence,
+            device=config.device,
+            imgsz=imgsz,
+        )
+
     if is_hailo_model(model_path):
         return HailoShuttleDetector(
             model_path,

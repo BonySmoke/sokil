@@ -17,9 +17,12 @@ from sokil.training.dataset import (
     _clip_id,
     _frame_index,
     _identify,
+    _parse_cvat_images_xml,
+    _pick_backgrounds,
     _split,
     _split_by_subset,
     _thin_by_frame_gap,
+    _thin_by_motion,
 )
 
 
@@ -380,3 +383,87 @@ class TestCappingPartitions:
 
         assert len(splits["train"]) == 200
         assert len(splits["valid"]) == 10
+
+
+def boxed(name: str, x: float, y: float = 0.0) -> dict:
+    """A sample with one 2 px box centred on (x, y)."""
+    return {
+        **sample(name),
+        "objects": [{"type": "box", "points": (x - 1, y - 1, x + 1, y + 1)}],
+    }
+
+
+def kept_indexes(samples: list[dict]) -> list[int]:
+    return [_frame_index(s["name"]) for s in samples]
+
+
+class TestThinByMotion:
+    def test_a_moving_object_keeps_every_frame(self):
+        samples = [boxed(f"clip_a_{i:06d}.jpg", x=10 * i) for i in range(5)]
+
+        assert kept_indexes(_thin_by_motion(samples, 5, 15)) == [0, 1, 2, 3, 4]
+
+    def test_a_still_object_is_kept_every_max_gap_frames(self):
+        samples = [boxed(f"clip_a_{i:06d}.jpg", x=100) for i in range(10)]
+
+        assert kept_indexes(_thin_by_motion(samples, 5, 4)) == [0, 4, 8]
+
+    def test_shift_is_measured_from_the_last_frame_kept(self):
+        # 2 px a frame never moves 5 px between neighbours, but it has moved 6
+        # from the last frame kept by the third step
+        samples = [boxed(f"clip_a_{i:06d}.jpg", x=2 * i) for i in range(7)]
+
+        assert kept_indexes(_thin_by_motion(samples, 5, 100)) == [0, 3, 6]
+
+    def test_each_clip_starts_afresh(self):
+        samples = [boxed("clip_a_000000.jpg", 0), boxed("clip_b_000001.jpg", 0)]
+
+        assert len(_thin_by_motion(samples, 5, 100)) == 2
+
+
+class TestPickBackgrounds:
+    def test_takes_ratio_per_annotated_frame_spread_through_the_clip(self):
+        empty = [sample(f"clip_a_{i:06d}.jpg") for i in range(100)]
+        annotated = [sample(f"clip_a_{i:06d}.jpg") for i in range(200, 240)]
+
+        picked = _pick_backgrounds(empty, annotated, 0.1)
+
+        assert kept_indexes(picked) == [0, 25, 50, 75]
+
+    def test_a_clip_without_annotated_frames_gives_none(self):
+        empty = [sample(f"clip_a_{i:06d}.jpg") for i in range(10)]
+        annotated = [sample("clip_b_000000.jpg")] * 10
+
+        assert _pick_backgrounds(empty, annotated, 0.5) == []
+
+    def test_never_more_than_there_are(self):
+        empty = [sample("clip_a_000000.jpg")]
+        annotated = [sample(f"clip_a_{i:06d}.jpg") for i in range(1, 50)]
+
+        assert len(_pick_backgrounds(empty, annotated, 1.0)) == 1
+
+    def test_ratio_zero_is_off(self):
+        assert _pick_backgrounds([sample("clip_a_000000.jpg")], [], 0) == []
+
+
+class TestParseEmptyFrames:
+    XML = """<annotations>
+      <image id="0" name="clip_a_000000.jpg" width="640" height="480">
+        <box label="Shuttlecock" xtl="1" ytl="2" xbr="3" ybr="4" occluded="0"/>
+      </image>
+      <image id="1" name="clip_a_000001.jpg" width="640" height="480"/>
+    </annotations>"""
+
+    def test_frames_without_a_shape_are_left_out_by_default(self, tmp_path):
+        path = tmp_path / "annotations.xml"
+        path.write_text(self.XML)
+
+        assert len(_parse_cvat_images_xml(path, "Shuttlecock")) == 1
+
+    def test_kept_with_no_objects_when_asked(self, tmp_path):
+        path = tmp_path / "annotations.xml"
+        path.write_text(self.XML)
+
+        samples = _parse_cvat_images_xml(path, "Shuttlecock", keep_empty=True)
+
+        assert [s["objects"] for s in samples][1] == []

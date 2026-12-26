@@ -26,6 +26,8 @@ from typing import Self
 import cv2
 import numpy as np
 
+from sokil.motion import FrameStacker
+
 logger = logging.getLogger(__name__)
 
 
@@ -174,6 +176,43 @@ class ShuttleDetector(Model):
 
         x1, y1, x2, y2 = (float(value) for value in xyxy[index])
         return (x1, y1, x2, y2), best
+
+
+class StackedShuttleDetector(ShuttleDetector):
+    """
+    A shuttle detector trained on three-frame stacks (see sokil.motion).
+
+    Each frame is stacked with the frames frame_spacing_ms and twice that
+    before it, as training built its images. set_fps has to be called with the
+    video's frame rate before the first frame (ShuttleTracker does), since the
+    spacing becomes a frame gap at that rate. Frames have to come one after
+    another, in decode order.
+    """
+
+    def __init__(
+        self,
+        model_path: str | Path,
+        frame_spacing_ms: float,
+        train_range_ms: tuple[float, float] | None = None,
+        **kwargs,
+    ):
+        super().__init__(model_path, **kwargs)
+        self.stacker = FrameStacker(frame_spacing_ms, train_range_ms)
+
+    def set_fps(self, fps: float) -> None:
+        self.stacker.set_fps(fps)
+
+    def best_box(
+        self,
+        image: np.ndarray,
+        confidence: float | None = None,
+        frame: int | None = None,
+    ) -> tuple[tuple[float, float, float, float], float] | None:
+        return super().best_box(self.stacker.push(image, frame), confidence, frame)
+
+    def release(self) -> None:
+        self.stacker.reset()
+        super().release()
 
 
 class Segmenter(Model):

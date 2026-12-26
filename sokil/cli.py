@@ -39,6 +39,36 @@ def configure_logging(verbose: bool, keep: tuple[str, ...] = ()):
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _shuttle_spacing(
+    override: float | None, model_path: str, published: bool, expects: dict
+):
+    """
+    The frame spacing to run the shuttle weights at, and the range they were
+    trained on: (0, None) for weights trained on single frames.
+
+    In order: --frame-spacing-ms when given; the motion.yaml beside the
+    dataset the weights were trained on; for the published weights, their
+    manifest. Nobody has to know the value: it travels with the weights.
+    """
+    from sokil.motion import weights_spacing
+
+    if override is not None:
+        return override, None
+
+    spacing = weights_spacing(model_path)
+    if spacing is not None:
+        return spacing.eval_ms, spacing.train_range_ms
+
+    if published and expects.get("frame_spacing_ms"):
+        low_high = expects.get("frame_spacing_range_ms")
+        return (
+            float(expects["frame_spacing_ms"]),
+            tuple(float(v) for v in low_high) if low_high else None,
+        )
+
+    return 0.0, None
+
+
 @app.command()
 def review(
     video_path: Annotated[str, typer.Option(help="The path to the video to review")],
@@ -126,6 +156,15 @@ def review(
             help="Frames per shuttle detector call. Currently only supported on a Hailo accelerator",
         ),
     ] = 16,
+    frame_spacing_ms: Annotated[
+        float | None,
+        typer.Option(
+            min=0,
+            help="Override the time between the three frames a motion shuttle "
+            "model combines (0: single-frame model). Normally read "
+            "from the weights",
+        ),
+    ] = None,
     verbose: Annotated[
         bool, typer.Option(help="Enable debug logging (per-hit verdicts, etc.)")
     ] = False,
@@ -148,6 +187,9 @@ def review(
 
     configure_logging(verbose)
 
+    # Stacking belongs to particular weights: the published ones declare it,
+    # weights given by path may not share it.
+    published_shuttle = shuttle_detector_model_path is None
     if shuttle_detector_model_path is None:
         shuttle_detector_model_path = str(ensure_model_path(ModelName.SHUTTLE))
     if court_segmentation_model_path is None:
@@ -183,6 +225,15 @@ def review(
             shuttle_expects.get("grayscale", True),
         )
 
+    spacing, spacing_range = _shuttle_spacing(
+        frame_spacing_ms,
+        shuttle_detector_model_path,
+        published_shuttle,
+        shuttle_expects,
+    )
+    if spacing:
+        typer.echo(f"Motion shuttle model: combining frames {spacing:g} ms apart")
+
     court_keypoint_model = None
     if court_keypoint_model_path:
         court_keypoint_model = PoseEstimator(court_keypoint_model_path)
@@ -206,7 +257,11 @@ def review(
         ),
         render_config=RenderConfig(output_fps=output_fps, explain=explain),
         court_solver_config=CourtSolverConfig(sample_seconds=court_sample_seconds),
-        tracker_config=TrackerConfig(batch_size=batch_size),
+        tracker_config=TrackerConfig(
+            batch_size=batch_size,
+            frame_spacing_ms=spacing,
+            frame_spacing_range_ms=spacing_range,
+        ),
     )
 
     review.stats.start()
@@ -277,20 +332,6 @@ def models_path(
         raise typer.Exit(code=1)
 
 
-def _format_expects(expects: dict, indent: str) -> list[str]:
-    """Render the expects block back out in the manifest's own style."""
-    lines = []
-    for key, value in expects.items():
-        if isinstance(value, bool):
-            rendered = "true" if value else "false"
-        elif isinstance(value, (list, tuple)):
-            rendered = "[" + ", ".join(str(item) for item in value) + "]"
-        else:
-            rendered = str(value)
-        lines.append(f"{indent}{key}: {rendered}")
-    return lines
-
-
 @models_app.command("pin")
 def models_pin(
     tag: Annotated[
@@ -310,31 +351,29 @@ def models_pin(
             "hashing local files"
         ),
     ] = False,
-    version: Annotated[
-        str | None,
-        typer.Option(
-            help="Version label (defaults to the tag without a leading 'models-')"
-        ),
-    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable debug logging")] = False,
 ):
     """
-    Print the manifest entries for a new set of weights.
+    Pin a published set of weights in sokil/models.yaml.
 
-    Paste the output into sokil/models.yaml — keeping its comments — and commit
-    it in the same change that publishes the release. Hashing the local files is
+    Models without new weights keep their entry. Hashing the local files is
     preferred over --from-release: it needs no network, and it pins the bytes
     you actually published rather than what a server reports about them.
     """
     from pathlib import Path
 
     from sokil.archive import sha256
-    from sokil.settings import model_names, model_spec, release_asset_digests
+    from sokil.settings import (
+        manifest,
+        model_names,
+        model_spec,
+        pin_models,
+        release_asset_digests,
+    )
 
     configure_logging(verbose)
 
-    label = version or tag.removeprefix("models-")
-
+    paths = {}
     if from_release:
         if weights:
             raise typer.BadParameter("--weights and --from-release are exclusive")
@@ -342,7 +381,7 @@ def models_pin(
     else:
         if not weights:
             raise typer.BadParameter(
-                "Pass --weights model=path for every model, or --from-release"
+                "Pass --weights model=path for each new model, or --from-release"
             )
         digests = {}
         for pair in weights:
@@ -353,30 +392,50 @@ def models_pin(
             if not path.is_file():
                 raise typer.BadParameter(f"No such file: {path}")
             digests[model_spec(name.strip(), ModelFormat.PT).asset] = sha256(path)
+            paths[name.strip()] = path
 
-    typer.echo("models:")
-    exit_code = 0
+    entries = {}
     for name in model_names():
         spec = model_spec(name, ModelFormat.PT)
         digest = digests.get(spec.asset)
         if digest is None:
-            typer.echo(f"  # {name}: no checksum for {spec.asset}", err=True)
-            exit_code = 1
+            typer.echo(f"{name}: no new weights, still {spec.release_tag}")
             continue
 
-        typer.echo(f"  {name}:")
-        # quoted: an unquoted date is YAML for datetime.date, not a string
-        typer.echo(f'    version: "{label}"')
-        typer.echo(f"    release_tag: {tag}")
-        typer.echo(f"    asset: {spec.asset}")
-        typer.echo(f'    sha256: "{digest}"')
-        if spec.expects:
-            typer.echo("    expects:")
-            for line in _format_expects(spec.expects, "      "):
-                typer.echo(line)
+        expects = dict(spec.expects)
+        if name in paths:
+            # Stacking belongs to these weights, not to the previous release:
+            # declared from what they were trained on, dropped if single-frame.
+            from sokil.motion import weights_spacing
 
-    if exit_code:
-        raise typer.Exit(code=exit_code)
+            spacing = weights_spacing(paths[name])
+            expects.pop("frame_spacing_ms", None)
+            expects.pop("frame_spacing_range_ms", None)
+            if spacing is not None:
+                expects["frame_spacing_ms"] = spacing.eval_ms
+                if spacing.train_range_ms is not None:
+                    expects["frame_spacing_range_ms"] = list(spacing.train_range_ms)
+
+        entries[name] = {"release_tag": tag, "asset": spec.asset, "sha256": digest}
+        if expects:
+            entries[name]["expects"] = expects
+
+        # accelerator builds are of particular weights, so they go with the old
+        formats = manifest()["models"][name].get("formats") or {}
+        if digest == spec.sha256 and formats:
+            entries[name]["formats"] = formats
+        elif formats:
+            typer.echo(
+                f"{name}: removed the {', '.join(formats)} build of the previous "
+                "weights; build and publish it again"
+            )
+
+    if not entries:
+        typer.echo(f"Release {tag} holds no weights to pin", err=True)
+        raise typer.Exit(code=1)
+
+    path = pin_models(entries)
+    typer.echo(f"Pinned {', '.join(entries)} to {tag} in {path}")
 
 
 @models_app.command("publish")
@@ -411,7 +470,9 @@ def models_publish(
     configure_logging(verbose)
 
     if format == ModelFormat.PT:
-        raise typer.BadParameter("The weights are published by make models-release")
+        raise typer.BadParameter(
+            "Only builds of the weights are published here, e.g. hailo8"
+        )
 
     builds = []
     for pair in model:
@@ -676,7 +737,6 @@ def calibrate_compute(
 
 @app.command()
 def create_cvat_task(
-    video_path: Annotated[str, typer.Option(help="The path to the video to annotate")],
     model: Annotated[
         str,
         typer.Option(
@@ -717,10 +777,39 @@ def create_cvat_task(
             help="CVAT project to create the task in (defaults per model; created if missing)"
         ),
     ] = None,
+    video_path: Annotated[
+        str | None, typer.Option(help="The path to the video to annotate")
+    ] = None,
+    frames_dir: Annotated[
+        str | None,
+        typer.Option(
+            help="A folder of already-extracted frames to annotate, instead of "
+            "a video. Frames should be named <clip>_<frame>.jpg"
+        ),
+    ] = None,
+    frame_list: Annotated[
+        str | None,
+        typer.Option(
+            help="With --frames-dir: a CSV whose 'image' column lists the "
+            "frames to use, relative to --frames-dir (e.g. selection.csv). "
+            "Shuttle only: x1, y1, x2, y2 columns pre-annotate draft boxes"
+        ),
+    ] = None,
+    task_name: Annotated[
+        str | None,
+        typer.Option(help="Task name (default: <model>-<video or folder name>)"),
+    ] = None,
+    subset: Annotated[
+        str | None,
+        typer.Option(
+            help="The task's Subset — Train, Validation or Test — which "
+            "export uses to place its clips"
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable debug logging")] = False,
 ):
     """
-    Extract frames from a video and create a CVAT annotation task.
+    Create a CVAT annotation task from a video or a folder of frames.
     """
     from pathlib import Path
 
@@ -728,8 +817,15 @@ def create_cvat_task(
 
     configure_logging(verbose)
 
+    if (video_path is None) == (frames_dir is None):
+        raise typer.BadParameter("Pass exactly one of --video-path or --frames-dir")
+
     task_id = create_cvat_task(
-        video_path=Path(video_path),
+        video_path=Path(video_path) if video_path else None,
+        frames_dir=Path(frames_dir) if frames_dir else None,
+        frame_list=Path(frame_list) if frame_list else None,
+        task_name=task_name,
+        subset=subset,
         kind=ModelKind(model),
         every_n_frames=every_n_frames,
         median_frame=median_frame,
@@ -1220,6 +1316,14 @@ def evaluate(
     results_dir: Annotated[
         str, typer.Option(help="Where the JSON record is written")
     ] = "evaluations",
+    frame_spacing_ms: Annotated[
+        float | None,
+        typer.Option(
+            help="Override the time between the three frames a motion shuttle "
+            "model combines (0: single-frame model). Normally read "
+            "from the weights"
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable verbose logging")] = False,
 ):
     """
@@ -1245,8 +1349,12 @@ def evaluate(
         summarise,
     )
     from sokil.hits import HitDetectionConfig
+    from sokil.tracker import TrackerConfig
 
     configure_logging(verbose)
+
+    if frame_spacing_ms is not None and frame_spacing_ms < 0:
+        raise typer.BadParameter("--frame-spacing-ms must be 0 or more")
 
     wanted_configurations = configuration or ["manual"]
     unknown = [name for name in wanted_configurations if name not in CONFIGURATIONS]
@@ -1261,7 +1369,15 @@ def evaluate(
     court_points = dataset.read("court_points")
     tracks = dataset.read("tracks")
 
-    wanted_clips = _clips_to_evaluate(dataset, events, tracks, split)
+    wanted_clips = _clips_to_evaluate(
+        dataset,
+        events,
+        tracks,
+        split,
+        need_tracks="manual" in wanted_configurations,
+        clips=clips,
+        court_points=court_points,
+    )
     hit_config = HitDetectionConfig()
 
     # The models declare the frames they were trained on, so that is what they
@@ -1274,6 +1390,19 @@ def evaluate(
             court_segmentation_model_path,
             need_court="automatic" in wanted_configurations,
         )
+
+    spacing, spacing_range = 0.0, None
+    if needs_models:
+        from sokil.settings import ModelName, model_spec
+
+        spacing, spacing_range = _shuttle_spacing(
+            frame_spacing_ms,
+            shuttle_kwargs["model"],
+            shuttle_detector_model_path is None,
+            model_spec(ModelName.SHUTTLE, ModelFormat.PT).expects,
+        )
+        if spacing:
+            typer.echo(f"Motion shuttle model: combining frames {spacing:g} ms apart")
 
     results = []
     for name in wanted_configurations:
@@ -1291,6 +1420,9 @@ def evaluate(
                 "court_points": court_points,
                 "hit_config": hit_config,
                 "grayscale": grayscale,
+                "tracker_config": TrackerConfig(
+                    frame_spacing_ms=spacing, frame_spacing_range_ms=spacing_range
+                ),
             }
 
             if name == "manual":
@@ -1356,17 +1488,26 @@ def _only_dataset_clips(rows: list[dict], known, named_tasks: bool) -> list[dict
     return kept
 
 
-def _clips_to_evaluate(dataset, events, tracks, split: str) -> list[str]:
-    """Report which clips can be measured, and stop if none can."""
+def _clips_to_evaluate(dataset, events, tracks, split: str, **filters) -> list[str]:
+    """Report which clips can be measured and which are left out, and stop if none can."""
     from sokil.evaluation.run import SplitUnavailable, clips_to_measure
 
     try:
-        return clips_to_measure(dataset, events, tracks, split)
+        wanted, skipped = clips_to_measure(dataset, events, tracks, split, **filters)
     except SplitUnavailable as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(code=1) from None
     except ValueError as error:
         raise typer.BadParameter(str(error)) from None
+
+    for reason, clip_ids in skipped.items():
+        typer.echo(
+            f"Skipping {len(clip_ids)} clip(s) with {reason}: {', '.join(clip_ids)}",
+            err=True,
+        )
+    typer.echo(f"Measuring {len(wanted)} clip(s)")
+
+    return wanted
 
 
 # Widest a clip's name may be in the table before its middle is stripped.
@@ -1481,8 +1622,7 @@ def _trim_clip(clip_id: str) -> str:
     """A clip id without the parts every clip shares."""
     import re
 
-    trimmed = re.sub(r"(-merged)*-cut-merged-\d+$", "", clip_id)
-    return trimmed.removeprefix("volan_leva_")
+    return re.sub(r"(-merged)*-cut-merged-\d+$", "", clip_id)
 
 
 def _short_clip(clip_id: str, width: int) -> str:
@@ -1555,6 +1695,29 @@ def export_cvat_dataset(
             "annotated on consecutive frames, leaves sparser tasks untouched"
         ),
     ] = 1,
+    min_movement_px: Annotated[
+        float,
+        typer.Option(
+            help="Thin by motion instead of frame gap: keep a frame when the "
+            "object moved at least this many pixels since the last one kept "
+            "(0 is off). A shuttle lying still stops outnumbering one in flight"
+        ),
+    ] = 0.0,
+    keep_still_every: Annotated[
+        int,
+        typer.Option(
+            help="With --min-movement-px: keep one frame in every N even "
+            "when nothing moved, so still shuttles are sampled, not dropped"
+        ),
+    ] = 15,
+    empty_frame_ratio: Annotated[
+        float,
+        typer.Option(
+            help="Add frames without an object, this many per annotated frame "
+            "kept (0.1 makes them about 9% of the dataset). Assumes every "
+            "frame of a task was annotated"
+        ),
+    ] = 0.0,
     valid_size: Annotated[
         float,
         typer.Option(
@@ -1592,8 +1755,85 @@ def export_cvat_dataset(
         valid_size=valid_size,
         test_size=test_size,
         seed_split=seed_split,
+        min_movement_px=min_movement_px,
+        keep_still_every=keep_still_every,
+        empty_frame_ratio=empty_frame_ratio,
     )
     typer.echo(f"Dataset ready: {data_yaml}")
+
+
+@app.command()
+def create_motion_dataset(
+    export: Annotated[
+        Path,
+        typer.Argument(
+            help="An exported shuttle dataset (images|labels/{train,valid,test})"
+        ),
+    ],
+    name: Annotated[
+        str,
+        typer.Option(
+            help="Name of this source: the folder it is written to in --out, "
+            "e.g. own or katowice"
+        ),
+    ],
+    frames_from: Annotated[
+        Path,
+        typer.Option(
+            help="Where to read the unlabelled frames before each labelled one: "
+            "a folder of videos, or the source.yaml of a dataset that comes as "
+            "images"
+        ),
+    ],
+    out: Annotated[
+        Path, typer.Option(help="The motion dataset, one folder per source")
+    ] = Path("training/motion/shuttle/datasets"),
+    seed: Annotated[int, typer.Option(help="Seed for the training spacings")] = 0,
+    override: Annotated[
+        bool, typer.Option(help="Replace this source if already added")
+    ] = False,
+    verbose: Annotated[bool, typer.Option(help="Enable verbose logging")] = False,
+):
+    """
+    Create a dataset for the motion shuttle detector: each image combines a
+    labelled frame with two earlier ones, so a moving shuttle leaves a trail.
+
+    Run once per source; the combined data.yaml in --out lists every source
+    added so far.
+
+    The time between the stacked frames is derived from the frame rates of all
+    the sources, and recorded in motion.yaml for the trained weights to find.
+    A source that changes it rebuilds the others.
+    """
+    from sokil.training import motion
+
+    configure_logging(verbose)
+
+    if (out / name).exists() and not override:
+        raise typer.BadParameter(
+            f"{out / name} exists; pass --override to build it again"
+        )
+
+    try:
+        source = motion.frames_from(frames_from)
+        spacing, stacked = motion.build(name, export, source, out, seed=seed)
+    except (ValueError, FileNotFoundError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from None
+
+    low, high = spacing.train_range_ms
+    typer.echo(
+        f"Frame spacing: training {low:g}-{high:g} ms, validation and "
+        f"inference {spacing.eval_ms:g} ms (from the sources' frame rates)"
+    )
+    for stacked_name, stats in stacked.items():
+        typer.echo(f"{stacked_name}:")
+        for split in ("train", "valid", "test"):
+            spacings = {ms: n for (s, ms), n in sorted(stats.items()) if s == split}
+            if spacings:
+                listed = ", ".join(f"{ms:g} ms: {n}" for ms, n in spacings.items())
+                typer.echo(f"  {split:5} {sum(spacings.values()):5} images ({listed})")
+    typer.echo(f"Dataset ready: {out / 'data.yaml'}")
 
 
 @app.command()

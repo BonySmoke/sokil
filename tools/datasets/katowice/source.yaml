@@ -1,0 +1,47 @@
+# Everything Sokil needs to know about this dataset that is not in its files.
+# Read by convert.py inside the sandbox and by the generic tools in
+# tools/datasets/ on the host.
+name: katowice
+title: Katowice instant review system dataset
+citation: >-
+  Kopania M., Nowisz J., Przelaskowski A. Automatic Shuttlecock Fall Detection
+  System in or out of a Court in Badminton Games. Sensors 22(21):8098, 2022.
+  doi:10.3390/s22218098
+url: https://pmc.ncbi.nlm.nih.gov/articles/PMC9655598/
+license:
+  name: CC BY 4.0
+  url: https://creativecommons.org/licenses/by/4.0/
+  note: >-
+    Data published by the paper's authors with no separate license; the
+    paper's CC BY 4.0 applies. Attribute the paper when used.
+
+# The downloaded files, checked before anything is read.
+files:
+  archive:
+    name: katowice_sets_annotated_images.tar
+    sha256: 3ba8f60048ec0ababa0437ce0678f700569fff785f5bbfd972f1fe34955c7d9d
+  annotations:
+    name: katowice_annotation_data.zip
+    sha256: fdf69c49b8af2ecc47cd63dd1cf689dc14cd430364e7ecc0c43f288bb0f93bee
+
+# Where convert.py's output lives on this machine (training/ is not committed).
+frames_dir: training/pretrain/katowice
+
+# Recording facts.
+fps: 190
+# Every camera is mounted sideways (up in the world is left in the image), so
+# videos are turned clockwise to come out upright.
+rotate: clockwise
+
+# Viewpoints, for splitting: SIDE_A and SIDE_B of one camera position look
+# alike, mirrored, so they are one group and are held out together.
+groups:
+  column: camera_position
+  pattern: "SIDE_[AB]_(?P<group>.+)"
+splits:
+  validation: [END_SERVE, SIDE_SERVE_LEFT, SIDE_SERVE_RIGHT]
+  test: [SIDE_CORNER_LEFT]
+
+# Only clips with a ground touch become landing-dataset videos.
+videos:
+  only_clips_with: ground_touch

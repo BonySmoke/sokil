@@ -1,7 +1,7 @@
 """
 Where the trained weights come from.
 
-models.yaml pins a version and a checksum per model,
+models.yaml pins a release and a checksum per model,
 and this module only resolves what the manifest names,
 downloading it when it is not already on disk.
 
@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
+from textwrap import indent
 
 import platformdirs
 import requests
@@ -80,12 +81,16 @@ class ModelSpec:
     """One model, as the manifest pins it (see models.yaml)."""
 
     name: str
-    version: str
     release_tag: str
     asset: str
     sha256: str | None
     expects: dict
     format: ModelFormat = ModelFormat.PT
+
+    @property
+    def version(self) -> str:
+        """The release tag without its models- prefix, e.g. 2026-09-16."""
+        return self.release_tag.removeprefix("models-")
 
     @property
     def is_archive(self) -> bool:
@@ -172,6 +177,23 @@ def manifest() -> dict:
     return _load_manifest(str(manifest_path()))
 
 
+def pin_models(entries: dict[str, dict]) -> Path:
+    """
+    Write new entries into the manifest, keeping its other models and the
+    comments above them.
+    """
+    path = manifest_path()
+    models = {**manifest()["models"], **entries}
+    head = path.read_text().partition("\nmodels:\n")[0]
+    blocks = [
+        indent(yaml.safe_dump({name: entry}, sort_keys=False), "  ")
+        for name, entry in models.items()
+    ]
+    path.write_text(f"{head}\nmodels:\n" + "\n".join(blocks))
+    _load_manifest.cache_clear()
+    return path
+
+
 def model_names() -> list[str]:
     """Every model the manifest pins."""
     return list(manifest()["models"])
@@ -199,9 +221,7 @@ def model_spec(
         raise ModelResolutionError(f"Unknown model '{key}'. Known models: {known}")
 
     entry = entries[key]
-    missing = [
-        field for field in ("version", "release_tag", "asset") if not entry.get(field)
-    ]
+    missing = [field for field in ("release_tag", "asset") if not entry.get(field)]
     if missing:
         raise ModelResolutionError(
             f"The manifest entry for '{key}' is missing: {', '.join(missing)}"
@@ -219,11 +239,10 @@ def model_spec(
             )
 
     # Everything is coerced to str because YAML infers types: an unquoted
-    # date version arrives as datetime.date and an all-digit checksum as int.
+    # all-digit checksum arrives as int.
     checksum = published.get("sha256")
     return ModelSpec(
         name=key,
-        version=str(entry["version"]),
         release_tag=str(entry["release_tag"]),
         asset=str(published["asset"]),
         sha256=str(checksum).strip() if checksum else None,

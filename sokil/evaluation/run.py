@@ -605,16 +605,33 @@ class SplitUnavailable(RuntimeError):
     """The split asked for has no clips in it yet."""
 
 
-def clips_to_measure(dataset, events, tracks, split: str) -> list[str]:
+def clips_to_measure(
+    dataset,
+    events,
+    tracks,
+    split: str,
+    *,
+    need_tracks: bool = True,
+    clips: pd.DataFrame | None = None,
+    court_points: pd.DataFrame | None = None,
+) -> tuple[list[str], dict[str, list[str]]]:
     """
-    The clips a configuration can be measured on, honouring the split.
+    The clips a run can be measured on, honouring the split.
 
-    A clip needs landings to be measured against and a ground-truth track to be
-    measured without the models, so it qualifies only when it has both.
+    Every clip needs landings to be measured against. A ground-truth track is
+    only needed when the run includes the manual configuration, which replays
+    it in place of the detector; the clip list is shared by every configuration
+    of one run so their figures stay comparable. Given the clip rows and the
+    court keypoints, clips that would only fail later are left out too: one
+    with no camera mode or court type cannot configure a court, and one whose
+    keypoints place no court — a single visible line — has nothing to judge a
+    landing against.
+
+    :returns: the clips to measure, and the clips left out keyed by reason.
     """
     from ..dataset.store import SPLITS
 
-    wanted = sorted(set(events["clip_id"]) & set(tracks["clip_id"]))
+    wanted = set(events["clip_id"])
 
     if split != "all":
         if split not in SPLITS:
@@ -622,17 +639,60 @@ def clips_to_measure(dataset, events, tracks, split: str) -> list[str]:
                 f"{split!r} is not a split; expected {sorted(SPLITS)} or 'all'"
             )
 
-        clips = set(dataset.read_splits()[split])
-        if not clips:
+        in_split = set(dataset.read_splits()[split])
+        if not in_split:
             raise SplitUnavailable(
                 f"The {split} split is empty — run 'sokil dataset split' first"
             )
-        wanted = [clip for clip in wanted if clip in clips]
+        wanted &= in_split
+
+    skipped: dict[str, list[str]] = {}
+
+    def leave_out(reason: str, clip_ids) -> None:
+        nonlocal wanted
+        dropped = sorted(set(clip_ids) & wanted)
+        if dropped:
+            skipped[reason] = dropped
+            wanted -= set(dropped)
+
+    if need_tracks:
+        leave_out(
+            "no ground-truth track (the manual configuration replays one)",
+            wanted - set(tracks["clip_id"]),
+        )
+
+    if clips is not None:
+        undescribed = [
+            clip_id
+            for clip_id in wanted
+            if clip_id not in clips.index
+            or pd.isna(clips.loc[clip_id, "camera_mode"])
+            or pd.isna(clips.loc[clip_id, "court_type"])
+        ]
+        leave_out("no camera_mode or court_type in clips.csv", undescribed)
+
+    if court_points is not None:
+        leave_out(
+            "court keypoints that place no court",
+            [c for c in wanted if not _keypoints_place_court(court_points, c)],
+        )
 
     if not wanted:
-        raise SplitUnavailable("No clip has both landings and a ground-truth track")
+        raise SplitUnavailable("No clip is left to measure")
 
-    return wanted
+    return sorted(wanted), skipped
+
+
+def _keypoints_place_court(court_points: pd.DataFrame, clip_id: str) -> bool:
+    """Whether the clip's first court keyframe determines a homography."""
+    keyframe = court_keyframe(court_points, clip_id, 0)
+    if keyframe is None:
+        return False
+    visible = keyframe[keyframe["visible"]]
+    matrix = image_to_court_homography(
+        list(visible["vertex"]), visible[["x_px", "y_px"]].to_numpy()
+    )
+    return matrix is not None
 
 
 def models_for(

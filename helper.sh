@@ -85,8 +85,12 @@ models_release() {
         export_onnx "$model" "$staging/$asset"
         [ -f "$staging/${asset%.*}.onnx" ] || die "ONNX export of $weights failed"
         uploads+=("$staging/$asset" "$staging/${asset%.*}.onnx")
-        pin_args+=("--weights $model=$weights")
+        pin_args+=(--weights "$model=$weights")
     done
+
+    if grep -laE '/Users/|/home/' "${uploads[@]}"; then
+        die "These contain paths of the computer they were trained on, so nothing was published. Use the copies train-model saves in training/<model>/models/."
+    fi
 
     gh release create "$tag" \
         --title "Weights $tag" \
@@ -94,12 +98,9 @@ models_release() {
         "${uploads[@]}"
 
     # Publishing alone changes nothing for users: the manifest is what the code
-    # reads, so say so rather than leaving the release half-applied.
-    echo
-    echo "Published. Now pin them in sokil/models.yaml:"
-    echo "  uv run sokil models pin --tag $tag \\"
-    printf '    %s \\\n' "${pin_args[@]::${#pin_args[@]}-1}"
-    printf '    %s\n' "${pin_args[${#pin_args[@]}-1]}"
+    # reads, so point it at the new release.
+    uv run --quiet --project "$REPO_ROOT" sokil models pin --tag "$tag" "${pin_args[@]}"
+    echo "Published. Review and commit sokil/models.yaml to start using them."
 }
 
 # --------------------------------------------------------------------------

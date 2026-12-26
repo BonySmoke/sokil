@@ -45,10 +45,35 @@ uv run sokil export-cvat-dataset --model shuttle
 
 This pulls the completed tasks and writes a dataset under `training/<model>/`, splitting it into train, validation and test. Frames are converted to the expected model format, e.g. `grayscale`.
 
+### Motion Shuttle Detector
+
+Optionally, you can train a shuttle detector that sees motion by looking at multiple frames.
+
+> [!NOTE]  
+> A motion shuttle detector reads three grey frames stacked into one image: frames `t - 2g`, `t - g` and `t`.
+> The time between the frames is the *frame spacing*, in milliseconds.
+> It is converted to a frame gap at each video's frame rate, so footage at different rates shows trails of the same lengths.
+
+Add each exported dataset, once per source:
+
+```bash
+uv run sokil create-motion-dataset training/shuttle/datasets --name own \
+    --frames-from dataset/videos
+uv run sokil create-motion-dataset training/pretrain/shuttle/datasets --name katowice \
+    --frames-from tools/datasets/katowice/source.yaml
+```
+
+The frame spacings are derived from the frame rates of all the footage in the dataset.
+
+Trained weights remember their dataset, so `review` and `evaluate` read the spacing from its `motion.yaml` and convert it at each video's frame rate.
+
 ## 3. Train
 
 ```bash
+# single-frame detector
 uv run sokil train-model --model shuttle
+# motion detector
+SOKIL_TRAINING_ROOT=training/motion uv run sokil train-model --model shuttle
 ```
 
 Per-model defaults come from `sokil/training/training.yaml`.
@@ -73,20 +98,12 @@ uv run sokil review --video-path clip.mp4 --output-path new.mp4 \
 
 ```bash
 make models-release MODELS_TAG=models-2026-09-06 \
-    SHUTTLE_WEIGHTS=runs/detect/train/weights/best.pt \
-    COURT_WEIGHTS=runs/segment/train/weights/best.pt
+    SHUTTLE_WEIGHTS=training/shuttle/models/train.pt \
+    COURT_WEIGHTS=training/court/models/train.pt
 ```
 
-**Pin them in the manifest.** This computes the checksums and prints the
-manifest entries:
-
-```bash
-uv run sokil models pin --tag models-2026-09-06 \
-    --weights shuttle=runs/detect/train/weights/best.pt \
-    --weights court=runs/segment/train/weights/best.pt
-```
-
-Paste the output into `sokil/models.yaml`, keeping its comments, and commit it.
+**Commit the pin.** The command also updates `sokil/models.yaml` with the new release and checksums.
+Review the change and commit it: from then on, this version of Sokil uses the new weights, while earlier versions keep theirs.
 
 ## 6. Compile for an accelerator (optional)
 
@@ -94,13 +111,11 @@ See [accelerators.md](accelerators.md), e.g. to compile for Hailo.
 
 ## Versioning
 
-`sokil/models.yaml` is the single source of truth for which weights a given
-commit expects. Nothing discovers a version at runtime.
+`sokil/models.yaml` is the single source of truth for which weights a given commit expects.
 
 | Field | Meaning |
 |---|---|
-| `version` | Human-facing label, dated `YYYY-MM-DD`. Make sure to quote it so that YAML parses it as a string. |
-| `release_tag` | The release carrying the asset, `models-<version>` by convention. |
+| `release_tag` | The release carrying the asset, `models-<YYYY-MM-DD>` by convention. |
 | `asset` | The published file name. |
 | `sha256` | The checksum. |
 | `expects` | What the weights were trained to be fed: image size, grayscale, class names. |
@@ -110,7 +125,7 @@ commit expects. Nothing discovers a version at runtime.
 1. Command line argument.
 2. `SOKIL_MODELS_DIR`, if set.
 3. The checkout's own `models/` directory — useful for trying weights you have just trained, before publishing anything.
-4. The download cache, keyed by version.
+4. The download cache, keyed by release.
 5. Otherwise the pinned release is downloaded. If that fails, the run fails.
 
 ```bash

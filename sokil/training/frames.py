@@ -92,6 +92,88 @@ def extract_court_frame(
     return path
 
 
+def list_frames(frames_dir: Path, frame_list: Path | None = None) -> list[Path]:
+    """
+    The frames in a folder of already-extracted images, for a task built from
+    frames rather than a video.
+
+    Without a list, every image under frames_dir is taken, in name order. With
+    one, only the frames it names are: a CSV with an ``image`` column of paths
+    relative to frames_dir, such as the ``selection.csv`` written by
+    tools/datasets/select_frames.py. Listed paths have to stay inside frames_dir and exist, so a typo or a
+    stale list fails here rather than as a short task.
+    """
+    from .config import IMAGE_SUFFIXES
+
+    frames_dir = frames_dir.resolve()
+    if not frames_dir.is_dir():
+        raise ValueError(f"Not a directory: {frames_dir}")
+
+    if frame_list is None:
+        paths = sorted(
+            p for p in frames_dir.rglob("*") if p.suffix.lower() in IMAGE_SUFFIXES
+        )
+    else:
+        import csv
+
+        with open(frame_list, newline="") as f:
+            reader = csv.DictReader(f)
+            if "image" not in (reader.fieldnames or []):
+                raise ValueError(f"{frame_list} has no 'image' column")
+            paths = []
+            for row in reader:
+                path = (frames_dir / row["image"]).resolve()
+                if not path.is_relative_to(frames_dir):
+                    raise ValueError(f"{row['image']!r} is outside {frames_dir}")
+                if not path.is_file():
+                    raise ValueError(
+                        f"{row['image']!r} listed in {frame_list} does not exist"
+                    )
+                paths.append(path)
+
+    if not paths:
+        raise ValueError(f"No frames found in {frames_dir}")
+
+    # CVAT is given a flat folder, so two frames may not share a name
+    names = {}
+    for path in paths:
+        if path.name in names:
+            raise ValueError(
+                f"Two frames are both named {path.name}: {names[path.name]} and {path}"
+            )
+        names[path.name] = path
+
+    return paths
+
+
+BOX_COLUMNS = ("x1", "y1", "x2", "y2")
+
+
+def frame_list_boxes(frame_list: Path) -> dict[str, tuple[float, ...]]:
+    """
+    Draft boxes a frame list carries, by frame file name, for pre-annotation.
+
+    A list may have x1, y1, x2, y2 columns in pixels of the listed image; a row
+    with them blank has no box. A list without the columns has no boxes.
+    """
+    import csv
+
+    with open(frame_list, newline="") as f:
+        reader = csv.DictReader(f)
+        if not set(BOX_COLUMNS) <= set(reader.fieldnames or []):
+            return {}
+        boxes = {}
+        for row in reader:
+            values = [row[column].strip() for column in BOX_COLUMNS]
+            if not any(values):
+                continue
+            x1, y1, x2, y2 = (float(value) for value in values)
+            if x2 <= x1 or y2 <= y1:
+                raise ValueError(f"Empty box for {row['image']!r} in {frame_list}")
+            boxes[Path(row["image"]).name] = (x1, y1, x2, y2)
+    return boxes
+
+
 def extract_frames(
     video_path: Path,
     output_dir: Path,

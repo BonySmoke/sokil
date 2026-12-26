@@ -76,8 +76,15 @@ def mode_coverage(
     that appears only in train is simply untested, which is a coverage gap
     worth stating out loud rather than discovering later.
     """
+    # A blank mode is read from clips.csv as NaN, not a missing key: it says
+    # nothing about coverage, and NaN cannot be sorted alongside the names.
+    known = {
+        clip: mode
+        for clip, mode in camera_modes.items()
+        if isinstance(mode, str) and mode
+    }
     by_split = {
-        name: {camera_modes[clip] for clip in clips if clip in camera_modes}
+        name: {known[clip] for clip in clips if clip in known}
         for name, clips in splits.items()
     }
 

@@ -16,6 +16,8 @@ from sokil.court import CourtCameraMode, CourtModelType
 from sokil.dataset.schema import columns
 from sokil.evaluation.run import (
     CONFIGURATIONS,
+    SplitUnavailable,
+    clips_to_measure,
     ground_truth_court,
     run_clip,
     strip_proximity,
@@ -447,3 +449,112 @@ class TestCourtOrientation:
         )
 
         assert result.court_error["vertex_cm"]["median"] < 1.0
+
+
+class TestClipsToMeasure:
+    """
+    Which clips one evaluation run covers. A clip that could only fail later is
+    left out up front, with the reason, instead of stopping the run halfway.
+    """
+
+    @staticmethod
+    def dataset(tmp_path, splits=None):
+        from sokil.dataset import Dataset
+
+        dataset = Dataset(tmp_path)
+        if splits:
+            dataset.write_splits(splits)
+        return dataset
+
+    @staticmethod
+    def events(*clip_ids):
+        return pd.DataFrame({"clip_id": list(clip_ids), "frame": 0})
+
+    @staticmethod
+    def tracks(*clip_ids):
+        return pd.DataFrame({"clip_id": list(clip_ids), "frame": 0})
+
+    @staticmethod
+    def clip_rows(**modes):
+        return pd.DataFrame(
+            [
+                {"clip_id": c, "camera_mode": mode, "court_type": "singles"}
+                for c, mode in modes.items()
+            ]
+        ).set_index("clip_id")
+
+    def test_tracks_are_required_only_for_manual(self, tmp_path):
+        args = (self.dataset(tmp_path), self.events("a", "b"), self.tracks("a"), "all")
+
+        assert clips_to_measure(*args, need_tracks=False) == (["a", "b"], {})
+
+        wanted, skipped = clips_to_measure(*args, need_tracks=True)
+        assert wanted == ["a"]
+        assert list(skipped.values()) == [["b"]]
+
+    def test_a_clip_without_a_camera_mode_is_left_out(self, tmp_path):
+        clips = self.clip_rows(a="full", b=float("nan"))
+
+        wanted, skipped = clips_to_measure(
+            self.dataset(tmp_path),
+            self.events("a", "b"),
+            self.tracks(),
+            "all",
+            need_tracks=False,
+            clips=clips,
+        )
+
+        assert wanted == ["a"]
+        assert any("camera_mode" in reason for reason in skipped)
+
+    def test_keypoints_on_a_single_line_are_left_out(self, tmp_path, court_points):
+        # Five vertices along one line: collinear, so they place no court.
+        from sokil.court import CourtModel
+
+        model = CourtModel().vertices
+        line = pd.DataFrame(
+            [
+                {
+                    "clip_id": "b",
+                    "frame": 0,
+                    "vertex": v,
+                    "x_px": to_image(*model[v - 1])[0],
+                    "y_px": to_image(*model[v - 1])[1],
+                    "visible": True,
+                    "source": "manual",
+                }
+                for v in (1, 2, 3, 4, 5)
+            ]
+        )
+        points = pd.concat([court_points, line], ignore_index=True)
+
+        wanted, skipped = clips_to_measure(
+            self.dataset(tmp_path),
+            self.events("clip_a", "b"),
+            self.tracks(),
+            "all",
+            need_tracks=False,
+            court_points=points,
+        )
+
+        assert wanted == ["clip_a"]
+        assert skipped == {"court keypoints that place no court": ["b"]}
+
+    def test_the_split_is_applied_before_the_filters(self, tmp_path):
+        dataset = self.dataset(
+            tmp_path, {"train": ["a"], "valid": [], "test": ["b", "c"]}
+        )
+
+        wanted, skipped = clips_to_measure(
+            dataset, self.events("a", "b", "c"), self.tracks("b"), "test"
+        )
+
+        # "a" has no track either, but it is outside the split: not reported.
+        assert wanted == ["b"]
+        assert list(skipped.values()) == [["c"]]
+
+    def test_nothing_left_stops_the_run(self, tmp_path):
+        with pytest.raises(SplitUnavailable):
+            clips_to_measure(
+                self.dataset(tmp_path), self.events("a"), self.tracks(), "all"
+            )
