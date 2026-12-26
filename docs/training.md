@@ -108,17 +108,16 @@ uv run sokil review --video-path clip.mp4 --output-path new.mp4 \
 
 ```bash
 make models-release MODELS_TAG=models-2026-09-06 \
-    SHUTTLE_WEIGHTS=runs/detect/train/weights/best.pt \
-    COURT_WEIGHTS=runs/segment/train/weights/best.pt
+    SHUTTLE_WEIGHTS=training/shuttle/models/train.pt \
+    COURT_WEIGHTS=training/court/models/train.pt
 ```
 
-**Pin them in the manifest.** This computes the checksums and prints the
-manifest entries:
+**Pin them in the manifest.** This computes the checksums and prints the manifest entries:
 
 ```bash
 uv run sokil models pin --tag models-2026-09-06 \
-    --weights shuttle=runs/detect/train/weights/best.pt \
-    --weights court=runs/segment/train/weights/best.pt
+    --weights shuttle=training/shuttle/models/train.pt \
+    --weights court=training/court/models/train.pt
 ```
 
 Paste the output into `sokil/models.yaml`, keeping its comments, and commit it.
@@ -129,8 +128,7 @@ See [accelerators.md](accelerators.md), e.g. to compile for Hailo.
 
 ## Versioning
 
-`sokil/models.yaml` is the single source of truth for which weights a given
-commit expects. Nothing discovers a version at runtime.
+`sokil/models.yaml` is the single source of truth for which weights a given commit expects.
 
 | Field | Meaning |
 |---|---|

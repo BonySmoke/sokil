@@ -3,7 +3,6 @@ Running a training job and keeping its best weights.
 """
 
 import logging
-import shutil
 from pathlib import Path
 
 from .config import MODEL_SPECS, TRAINING_ROOT, ModelKind
@@ -72,6 +71,43 @@ def _train_output(results) -> tuple[Path, Path]:
     """Locate a finished run's directory and its best weights."""
     save_dir = Path(results.save_dir)
     return save_dir, save_dir / "weights" / "best.pt"
+
+
+def _without_local_paths(value, roots: list, seen: dict):
+    """
+    A checkpoint without absolute paths, which would carry a username.
+
+    Paths under a root become relative to it (motion weights find their frame
+    spacing through the dataset's); others keep only their last part.
+    """
+    if isinstance(value, (str, Path)):
+        path = Path(value)
+        if not path.is_absolute():
+            return value
+        root = next((root for root in roots if path.is_relative_to(root)), None)
+        return str(path.relative_to(root)) if root else path.name
+
+    if id(value) not in seen:
+        seen[id(value)] = value
+        if isinstance(value, dict):
+            value.update(
+                {k: _without_local_paths(v, roots, seen) for k, v in value.items()}
+            )
+        elif isinstance(value, list):
+            value[:] = [_without_local_paths(item, roots, seen) for item in value]
+        elif hasattr(value, "__dict__") and not isinstance(value, type):
+            _without_local_paths(vars(value), roots, seen)
+    return value
+
+
+def save_shareable(weights: Path, destination: Path) -> None:
+    """Copy trained weights without the paths of this computer."""
+    import torch
+
+    checkpoint = torch.load(weights, map_location="cpu", weights_only=False)
+    git_root = (checkpoint.pop("git", None) or {}).get("root")
+    roots = [root for root in (git_root, Path.cwd()) if root]
+    torch.save(_without_local_paths(checkpoint, roots, {}), destination)
 
 
 def train_model(
@@ -165,7 +201,7 @@ def train_model(
     models_dir = TRAINING_ROOT / kind.value / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
     destination = models_dir / f"{save_dir.name}.pt"
-    shutil.copy2(best, destination)
+    save_shareable(best, destination)
 
-    logger.info("Best weights copied to %s", destination)
+    logger.info("Best weights, ready to share, saved to %s", destination)
     return destination

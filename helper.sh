@@ -88,6 +88,10 @@ models_release() {
         pin_args+=("--weights $model=$weights")
     done
 
+    if grep -laE '/Users/|/home/' "${uploads[@]}"; then
+        die "These contain paths of the computer they were trained on, so nothing was published. Use the copies train-model saves in training/<model>/models/."
+    fi
+
     gh release create "$tag" \
         --title "Weights $tag" \
         --notes "Trained weights for the shuttle detector and court segmenter, as PyTorch (.pt) and ONNX (.onnx)." \
