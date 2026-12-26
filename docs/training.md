@@ -45,10 +45,45 @@ uv run sokil export-cvat-dataset --model shuttle
 
 This pulls the completed tasks and writes a dataset under `training/<model>/`, splitting it into train, validation and test. Frames are converted to the expected model format, e.g. `grayscale`.
 
+### Motion Shuttle Detector
+
+Optionally, you can train a shuttle detector that sees motion by looking at multiple frames.
+
+> [!NOTE]  
+> A motion shuttle detector reads three grey frames stacked into one image: frames `t - 2g`, `t - g` and `t`.
+> The time between the frames is the *frame spacing*, in milliseconds.
+> It is converted to a frame gap at each video's frame rate, so footage at different rates shows trails of the same lengths.
+
+Add each exported dataset, once per source:
+
+```bash
+uv run sokil create-motion-dataset training/shuttle/datasets --name own \
+    --frames-from dataset/videos
+uv run sokil create-motion-dataset training/pretrain/shuttle/datasets --name katowice \
+    --frames-from tools/datasets/katowice/source.yaml
+```
+
+An export holds only the labelled frames, so `--frames-from` says where to read the frames before them: a folder of videos, or the `source.yaml` of a dataset that comes as images.
+
+The frame spacings are derived from the frame rates of all the footage in the dataset, so there is nothing to choose:
+
+| Spacing | Rule | 120 + 190 fps footage |
+|---|---|---|
+| Shortest in training | 1 frame of the fastest camera | 5.3 ms |
+| Longest in training | 2 frames of the slowest camera | 16.7 ms |
+| Validation and inference | 1 frame of the slowest camera, the shortest every camera can produce | 8.3 ms |
+
+They are recorded in `motion.yaml` beside the dataset, together with how each source was built. A source with a new frame rate can change them; the command then rebuilds the other sources itself, so all of them are validated at the same spacing. It prints the spacings each split actually got. The result lands in `training/motion/shuttle/datasets/`, with `train_overrides.yaml` turning colour augmentation off.
+
+Trained weights remember their dataset, so `review` and `evaluate` read the spacing from its `motion.yaml` and convert it at each video's frame rate. They warn when a video's frame rate can't reach the range the model was trained on, e.g. a 30 fps video on a model trained up to 17 ms. `--frame-spacing-ms` overrides it, e.g. for weights copied away from their dataset. `sokil models pin` writes the spacing into `sokil/models.yaml` from the weights, so published weights carry it too.
+
 ## 3. Train
 
 ```bash
+# single-frame detector
 uv run sokil train-model --model shuttle
+# motion detector
+SOKIL_TRAINING_ROOT=training/motion uv run sokil train-model --model shuttle
 ```
 
 Per-model defaults come from `sokil/training/training.yaml`.

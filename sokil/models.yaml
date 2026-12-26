@@ -8,6 +8,12 @@
 # set SOKIL_MODELS_REPO to override
 repo: BonySmoke/sokil
 
+# expects: what the weights were trained on, honoured by review and evaluate:
+#   imgsz, grayscale, classes, and for a motion shuttle model
+#   frame_spacing_ms (the time between the frames it combines) and
+#   frame_spacing_range_ms (the range it trained on; see sokil/motion.py).
+#   `sokil models pin` fills the spacing from the weights.
+
 models:
   shuttle:
     version: "2026-09-16"

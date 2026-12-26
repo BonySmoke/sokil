@@ -15,6 +15,7 @@ from sokil.models import (
     PoseEstimator,
     Segmenter,
     ShuttleDetector,
+    StackedShuttleDetector,
     _to_numpy,
 )
 
@@ -279,6 +280,39 @@ class TestShuttleDetector:
 
         assert box == (1.0, 2.0, 3.0, 4.0)
         assert np.isnan(confidence)
+
+
+def grey(value):
+    """A colour frame whose grey conversion is `value` everywhere."""
+    return np.full((2, 2, 3), value, np.uint8)
+
+
+class TestStackedShuttleDetector:
+    # The stacking itself is tested in test_motion.py; this is the wiring.
+
+    def test_the_model_is_handed_the_stack(self):
+        detector = StackedShuttleDetector("weights.pt", frame_spacing_ms=9)
+        detector.set_fps(120)  # 9 ms is one frame at 120 fps
+        detector.model.results = [FakeResult(boxes=None)]
+
+        detector.best_box(grey(10), frame=0)
+        detector.best_box(grey(20), frame=1)
+
+        image, _ = detector.model.calls[-1]
+        assert image[0, 0].tolist() == [10, 10, 20]
+
+    def test_the_spacing_becomes_a_gap_at_the_video_rate(self):
+        detector = StackedShuttleDetector("weights.pt", frame_spacing_ms=9)
+
+        detector.set_fps(190)
+
+        assert detector.stacker.gap == 2
+
+    def test_a_frame_before_the_rate_is_known_is_refused(self):
+        detector = StackedShuttleDetector("weights.pt", frame_spacing_ms=9)
+
+        with pytest.raises(RuntimeError, match="set_fps"):
+            detector.best_box(grey(10), frame=0)
 
 
 class TestSegmenter:

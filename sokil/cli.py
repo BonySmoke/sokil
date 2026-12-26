@@ -39,6 +39,36 @@ def configure_logging(verbose: bool, keep: tuple[str, ...] = ()):
             logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
+def _shuttle_spacing(
+    override: float | None, model_path: str, published: bool, expects: dict
+):
+    """
+    The frame spacing to run the shuttle weights at, and the range they were
+    trained on: (0, None) for weights trained on single frames.
+
+    In order: --frame-spacing-ms when given; the motion.yaml beside the
+    dataset the weights were trained on; for the published weights, their
+    manifest. Nobody has to know the value: it travels with the weights.
+    """
+    from sokil.motion import weights_spacing
+
+    if override is not None:
+        return override, None
+
+    spacing = weights_spacing(model_path)
+    if spacing is not None:
+        return spacing.eval_ms, spacing.train_range_ms
+
+    if published and expects.get("frame_spacing_ms"):
+        low_high = expects.get("frame_spacing_range_ms")
+        return (
+            float(expects["frame_spacing_ms"]),
+            tuple(float(v) for v in low_high) if low_high else None,
+        )
+
+    return 0.0, None
+
+
 @app.command()
 def review(
     video_path: Annotated[str, typer.Option(help="The path to the video to review")],
@@ -126,6 +156,15 @@ def review(
             help="Frames per shuttle detector call. Currently only supported on a Hailo accelerator",
         ),
     ] = 16,
+    frame_spacing_ms: Annotated[
+        float | None,
+        typer.Option(
+            min=0,
+            help="Override the time between the three frames a motion shuttle "
+            "model combines (0: single-frame model). Normally read "
+            "from the weights",
+        ),
+    ] = None,
     verbose: Annotated[
         bool, typer.Option(help="Enable debug logging (per-hit verdicts, etc.)")
     ] = False,
@@ -148,6 +187,9 @@ def review(
 
     configure_logging(verbose)
 
+    # Stacking belongs to particular weights: the published ones declare it,
+    # weights given by path may not share it.
+    published_shuttle = shuttle_detector_model_path is None
     if shuttle_detector_model_path is None:
         shuttle_detector_model_path = str(ensure_model_path(ModelName.SHUTTLE))
     if court_segmentation_model_path is None:
@@ -183,6 +225,15 @@ def review(
             shuttle_expects.get("grayscale", True),
         )
 
+    spacing, spacing_range = _shuttle_spacing(
+        frame_spacing_ms,
+        shuttle_detector_model_path,
+        published_shuttle,
+        shuttle_expects,
+    )
+    if spacing:
+        typer.echo(f"Motion shuttle model: combining frames {spacing:g} ms apart")
+
     court_keypoint_model = None
     if court_keypoint_model_path:
         court_keypoint_model = PoseEstimator(court_keypoint_model_path)
@@ -206,7 +257,11 @@ def review(
         ),
         render_config=RenderConfig(output_fps=output_fps, explain=explain),
         court_solver_config=CourtSolverConfig(sample_seconds=court_sample_seconds),
-        tracker_config=TrackerConfig(batch_size=batch_size),
+        tracker_config=TrackerConfig(
+            batch_size=batch_size,
+            frame_spacing_ms=spacing,
+            frame_spacing_range_ms=spacing_range,
+        ),
     )
 
     review.stats.start()
@@ -335,6 +390,7 @@ def models_pin(
 
     label = version or tag.removeprefix("models-")
 
+    paths = {}
     if from_release:
         if weights:
             raise typer.BadParameter("--weights and --from-release are exclusive")
@@ -353,6 +409,7 @@ def models_pin(
             if not path.is_file():
                 raise typer.BadParameter(f"No such file: {path}")
             digests[model_spec(name.strip(), ModelFormat.PT).asset] = sha256(path)
+            paths[name.strip()] = path
 
     typer.echo("models:")
     exit_code = 0
@@ -370,9 +427,22 @@ def models_pin(
         typer.echo(f"    release_tag: {tag}")
         typer.echo(f"    asset: {spec.asset}")
         typer.echo(f'    sha256: "{digest}"')
-        if spec.expects:
+        expects = dict(spec.expects)
+        if name in paths:
+            # Stacking belongs to these weights, not to the previous release:
+            # declared from what they were trained on, dropped if single-frame.
+            from sokil.motion import weights_spacing
+
+            spacing = weights_spacing(paths[name])
+            expects.pop("frame_spacing_ms", None)
+            expects.pop("frame_spacing_range_ms", None)
+            if spacing is not None:
+                expects["frame_spacing_ms"] = spacing.eval_ms
+                if spacing.train_range_ms is not None:
+                    expects["frame_spacing_range_ms"] = list(spacing.train_range_ms)
+        if expects:
             typer.echo("    expects:")
-            for line in _format_expects(spec.expects, "      "):
+            for line in _format_expects(expects, "      "):
                 typer.echo(line)
 
     if exit_code:
@@ -1255,6 +1325,14 @@ def evaluate(
     results_dir: Annotated[
         str, typer.Option(help="Where the JSON record is written")
     ] = "evaluations",
+    frame_spacing_ms: Annotated[
+        float | None,
+        typer.Option(
+            help="Override the time between the three frames a motion shuttle "
+            "model combines (0: single-frame model). Normally read "
+            "from the weights"
+        ),
+    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable verbose logging")] = False,
 ):
     """
@@ -1280,8 +1358,12 @@ def evaluate(
         summarise,
     )
     from sokil.hits import HitDetectionConfig
+    from sokil.tracker import TrackerConfig
 
     configure_logging(verbose)
+
+    if frame_spacing_ms is not None and frame_spacing_ms < 0:
+        raise typer.BadParameter("--frame-spacing-ms must be 0 or more")
 
     wanted_configurations = configuration or ["manual"]
     unknown = [name for name in wanted_configurations if name not in CONFIGURATIONS]
@@ -1310,6 +1392,19 @@ def evaluate(
             need_court="automatic" in wanted_configurations,
         )
 
+    spacing, spacing_range = 0.0, None
+    if needs_models:
+        from sokil.settings import ModelName, model_spec
+
+        spacing, spacing_range = _shuttle_spacing(
+            frame_spacing_ms,
+            shuttle_kwargs["model"],
+            shuttle_detector_model_path is None,
+            model_spec(ModelName.SHUTTLE, ModelFormat.PT).expects,
+        )
+        if spacing:
+            typer.echo(f"Motion shuttle model: combining frames {spacing:g} ms apart")
+
     results = []
     for name in wanted_configurations:
         typer.echo(f"\n{name}: {CONFIGURATIONS[name]}")
@@ -1326,6 +1421,9 @@ def evaluate(
                 "court_points": court_points,
                 "hit_config": hit_config,
                 "grayscale": grayscale,
+                "tracker_config": TrackerConfig(
+                    frame_spacing_ms=spacing, frame_spacing_range_ms=spacing_range
+                ),
             }
 
             if name == "manual":
@@ -1655,6 +1753,80 @@ def export_cvat_dataset(
         empty_frame_ratio=empty_frame_ratio,
     )
     typer.echo(f"Dataset ready: {data_yaml}")
+
+
+@app.command()
+def create_motion_dataset(
+    export: Annotated[
+        Path,
+        typer.Argument(
+            help="An exported shuttle dataset (images|labels/{train,valid,test})"
+        ),
+    ],
+    name: Annotated[
+        str,
+        typer.Option(
+            help="Name of this source: the folder it is written to in --out, "
+            "e.g. own or katowice"
+        ),
+    ],
+    frames_from: Annotated[
+        Path,
+        typer.Option(
+            help="Where to read the unlabelled frames before each labelled one: "
+            "a folder of videos, or the source.yaml of a dataset that comes as "
+            "images"
+        ),
+    ],
+    out: Annotated[
+        Path, typer.Option(help="The motion dataset, one folder per source")
+    ] = Path("training/motion/shuttle/datasets"),
+    seed: Annotated[int, typer.Option(help="Seed for the training spacings")] = 0,
+    override: Annotated[
+        bool, typer.Option(help="Replace this source if already added")
+    ] = False,
+    verbose: Annotated[bool, typer.Option(help="Enable verbose logging")] = False,
+):
+    """
+    Create a dataset for the motion shuttle detector: each image combines a
+    labelled frame with two earlier ones, so a moving shuttle leaves a trail.
+
+    Run once per source; the combined data.yaml in --out lists every source
+    added so far.
+
+    The time between the stacked frames is derived from the frame rates of all
+    the sources, and recorded in motion.yaml for the trained weights to find.
+    A source that changes it rebuilds the others.
+    """
+    from sokil.training import motion
+
+    configure_logging(verbose)
+
+    if (out / name).exists() and not override:
+        raise typer.BadParameter(
+            f"{out / name} exists; pass --override to build it again"
+        )
+
+    try:
+        source = motion.frames_from(frames_from)
+        spacing, stacked = motion.build(name, export, source, out, seed=seed)
+    except (ValueError, FileNotFoundError) as error:
+        typer.echo(str(error), err=True)
+        raise typer.Exit(code=1) from None
+
+    low, high = spacing.train_range_ms
+    typer.echo(
+        f"Frame spacing: training {low:g}-{high:g} ms, validation and "
+        f"inference {spacing.eval_ms:g} ms (from the sources' frame rates)"
+    )
+    for stacked_name, stats in stacked.items():
+        typer.echo(f"{stacked_name}:")
+        for split in ("train", "valid", "test"):
+            spacings = {ms: n for (s, ms), n in sorted(stats.items()) if s == split}
+            if spacings:
+                listed = ", ".join(f"{ms:g} ms: {n}" for ms, n in spacings.items())
+                typer.echo(f"  {split:5} {sum(spacings.values()):5} images ({listed})")
+    typer.echo(f"Dataset ready: {out / 'data.yaml'}")
 
 
 @app.command()

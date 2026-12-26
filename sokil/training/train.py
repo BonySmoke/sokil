@@ -20,6 +20,54 @@ def latest_checkpoint(kind: ModelKind) -> Path | None:
     return checkpoints[-1] if checkpoints else None
 
 
+# Set by train_model itself, from its own arguments; a dataset may not move them
+RESERVED_TRAIN_ARGS = frozenset(
+    {
+        "data",
+        "epochs",
+        "imgsz",
+        "device",
+        "batch",
+        "workers",
+        "cache",
+        "patience",
+        "deterministic",
+        "project",
+        "resume",
+        "model",
+    }
+)
+
+OVERRIDES_FILE = "train_overrides.yaml"
+
+
+def dataset_overrides(data_yaml: Path) -> dict:
+    """
+    Training arguments a dataset needs, read from train_overrides.yaml beside
+    its data.yaml.
+
+    Some datasets only make sense with particular augmentation: one whose
+    channels are consecutive frames rather than colours has to switch off the
+    hue and saturation shifts, which would mix time steps. That is a property
+    of the data, so it travels with the data rather than with the model config.
+    """
+    import yaml
+
+    path = data_yaml.parent / OVERRIDES_FILE
+    if not path.exists():
+        return {}
+    overrides = yaml.safe_load(path.read_text()) or {}
+    if not isinstance(overrides, dict):
+        raise TypeError(f"{path} must be a mapping of training arguments")
+    reserved = sorted(RESERVED_TRAIN_ARGS & set(overrides))
+    if reserved:
+        raise ValueError(
+            f"{path} sets {reserved}, which train-model controls; pass them as "
+            f"options instead"
+        )
+    return overrides
+
+
 def _train_output(results) -> tuple[Path, Path]:
     """Locate a finished run's directory and its best weights."""
     save_dir = Path(results.save_dir)
@@ -79,8 +127,15 @@ def train_model(
         "cache": cache,
         "patience": patience,
         "deterministic": deterministic,
-        "project": str(TRAINING_ROOT / kind.value / "runs"),
+        # absolute on purpose: ultralytics nests a relative project under its
+        # own runs_dir/<task>/, which would hide runs from latest_checkpoint
+        "project": str((TRAINING_ROOT / kind.value / "runs").resolve()),
     }
+
+    overrides = dataset_overrides(data_yaml)
+    if overrides:
+        logger.info("Dataset training overrides from %s: %s", OVERRIDES_FILE, overrides)
+        train_args.update(overrides)
 
     if resume:
         checkpoint = Path(weights) if base_weights else latest_checkpoint(kind)
