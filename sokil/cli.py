@@ -1590,6 +1590,29 @@ def export_cvat_dataset(
             "annotated on consecutive frames, leaves sparser tasks untouched"
         ),
     ] = 1,
+    min_movement_px: Annotated[
+        float,
+        typer.Option(
+            help="Thin by motion instead of frame gap: keep a frame when the "
+            "object moved at least this many pixels since the last one kept "
+            "(0 is off). A shuttle lying still stops outnumbering one in flight"
+        ),
+    ] = 0.0,
+    keep_still_every: Annotated[
+        int,
+        typer.Option(
+            help="With --min-movement-px: keep one frame in every N even "
+            "when nothing moved, so still shuttles are sampled, not dropped"
+        ),
+    ] = 15,
+    empty_frame_ratio: Annotated[
+        float,
+        typer.Option(
+            help="Add frames without an object, this many per annotated frame "
+            "kept (0.1 makes them about 9% of the dataset). Assumes every "
+            "frame of a task was annotated"
+        ),
+    ] = 0.0,
     valid_size: Annotated[
         float,
         typer.Option(
@@ -1627,6 +1650,9 @@ def export_cvat_dataset(
         valid_size=valid_size,
         test_size=test_size,
         seed_split=seed_split,
+        min_movement_px=min_movement_px,
+        keep_still_every=keep_still_every,
+        empty_frame_ratio=empty_frame_ratio,
     )
     typer.echo(f"Dataset ready: {data_yaml}")
 
