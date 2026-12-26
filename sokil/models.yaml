@@ -12,11 +12,12 @@ repo: BonySmoke/sokil
 #   imgsz, grayscale, classes, and for a motion shuttle model
 #   frame_spacing_ms (the time between the frames it combines) and
 #   frame_spacing_range_ms (the range it trained on; see sokil/motion.py).
-#   `sokil models pin` fills the spacing from the weights.
+#   The spacing is read from the weights.
+#
+# `sokil models pin` rewrites the entries below; keep comments above them.
 
 models:
   shuttle:
-    version: "2026-09-16"
     release_tag: models-2026-09-16
     asset: shuttle-detect.pt
     sha256: "d34da120cfa4b9f39d6123f9aaede2894dda5b3f0f42c300a2d8d253fa93ae5a"
@@ -27,7 +28,6 @@ models:
         - Shuttlecock
 
   court:
-    version: "2026-09-16"
     release_tag: models-2026-09-16
     asset: court-segment.pt
     sha256: "48294457b8db5fadf58206b80fbabd08fdbeb2d433bdc1e449fc1f684a4b8fd0"

@@ -112,15 +112,8 @@ make models-release MODELS_TAG=models-2026-09-06 \
     COURT_WEIGHTS=training/court/models/train.pt
 ```
 
-**Pin them in the manifest.** This computes the checksums and prints the manifest entries:
-
-```bash
-uv run sokil models pin --tag models-2026-09-06 \
-    --weights shuttle=training/shuttle/models/train.pt \
-    --weights court=training/court/models/train.pt
-```
-
-Paste the output into `sokil/models.yaml`, keeping its comments, and commit it.
+**Commit the pin.** The command also updates `sokil/models.yaml` with the new release and checksums.
+Review the change and commit it: from then on, this version of Sokil uses the new weights, while earlier versions keep theirs.
 
 ## 6. Compile for an accelerator (optional)
 
@@ -132,8 +125,7 @@ See [accelerators.md](accelerators.md), e.g. to compile for Hailo.
 
 | Field | Meaning |
 |---|---|
-| `version` | Human-facing label, dated `YYYY-MM-DD`. Make sure to quote it so that YAML parses it as a string. |
-| `release_tag` | The release carrying the asset, `models-<version>` by convention. |
+| `release_tag` | The release carrying the asset, `models-<YYYY-MM-DD>` by convention. |
 | `asset` | The published file name. |
 | `sha256` | The checksum. |
 | `expects` | What the weights were trained to be fed: image size, grayscale, class names. |
@@ -143,7 +135,7 @@ See [accelerators.md](accelerators.md), e.g. to compile for Hailo.
 1. Command line argument.
 2. `SOKIL_MODELS_DIR`, if set.
 3. The checkout's own `models/` directory — useful for trying weights you have just trained, before publishing anything.
-4. The download cache, keyed by version.
+4. The download cache, keyed by release.
 5. Otherwise the pinned release is downloaded. If that fails, the run fails.
 
 ```bash

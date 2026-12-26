@@ -13,9 +13,11 @@ import tarfile
 
 import pytest
 import requests
+from typer.testing import CliRunner
 
 from sokil import settings
 from sokil.archive import pack_directory, sha256
+from sokil.cli import app
 from sokil.settings import (
     ModelFormat,
     ModelName,
@@ -42,7 +44,6 @@ MANIFEST = """
 repo: someone/sokil
 models:
   shuttle:
-    version: "v3"
     release_tag: models-v3
     asset: shuttle-detect.pt
     sha256: {shuttle_sha}
@@ -54,7 +55,6 @@ models:
         asset: shuttle-detect-hailo8_hailo_model.tar.gz
         sha256: {hailo_sha}
   court:
-    version: "v3"
     release_tag: models-v3
     asset: court-segment.pt
     sha256:
@@ -216,7 +216,6 @@ class TestModelSpec:
 
         assert spec == ModelSpec(
             name="shuttle",
-            version="v3",
             release_tag="models-v3",
             asset="shuttle-detect.pt",
             sha256=SHUTTLE_SHA,
@@ -232,7 +231,7 @@ class TestModelSpec:
 
     def test_an_entry_missing_a_required_field_is_reported(self, isolated_environment):
         isolated_environment.write_text(
-            "repo: x\nmodels:\n  shuttle:\n    version: v1\n"
+            "repo: x\nmodels:\n  shuttle:\n    sha256: abc\n"
         )
         _load_manifest.cache_clear()
 
@@ -254,7 +253,7 @@ class TestModelSpec:
         before = model_spec("shuttle").cache_path
         isolated_environment.write_text(
             MANIFEST.format(shuttle_sha=SHUTTLE_SHA, hailo_sha=HAILO_SHA).replace(
-                '"v3"', '"v4"', 1
+                "models-v3", "models-v4", 1
             )
         )
         _load_manifest.cache_clear()
@@ -286,7 +285,7 @@ class TestRepoAndDirectories:
         assert models_repo() == "fork/sokil"
 
     def test_a_manifest_naming_no_repo_cannot_download(self, isolated_environment):
-        isolated_environment.write_text("models:\n  shuttle:\n    version: v1\n")
+        isolated_environment.write_text("models:\n  shuttle:\n    asset: a.pt\n")
         _load_manifest.cache_clear()
 
         with pytest.raises(ModelResolutionError, match="names no 'repo'"):
@@ -737,3 +736,53 @@ class TestFormats:
 
         assert path.name == HAILO_DIRECTORY
         assert sorted(child.name for child in path.iterdir()) == ["train-hailo8.hef"]
+
+
+class TestPin:
+    """`sokil models pin` writes a new release into the manifest."""
+
+    @pytest.fixture
+    def pin(self, isolated_environment, tmp_path):
+        isolated_environment.write_text(
+            "# a comment to keep\n" + isolated_environment.read_text()
+        )
+        weights = tmp_path / "new.pt"
+        weights.write_bytes(b"new weights")
+
+        def run(*arguments):
+            return CliRunner().invoke(
+                app, ["models", "pin", "--tag", "models-v4", *arguments]
+            )
+
+        run.weights = weights
+        return run
+
+    def test_new_weights_replace_their_entry(self, pin, isolated_environment):
+        result = pin("--weights", f"shuttle={pin.weights}")
+
+        assert result.exit_code == 0, result.output
+        spec = model_spec("shuttle")
+        assert (spec.release_tag, spec.version) == ("models-v4", "v4")
+        assert spec.sha256 == hashlib.sha256(b"new weights").hexdigest()
+        assert spec.expects == {"imgsz": 640, "grayscale": True}
+
+    def test_the_rest_of_the_manifest_is_kept(self, pin, isolated_environment):
+        before = model_spec("court")
+        pin("--weights", f"shuttle={pin.weights}")
+
+        assert model_spec("court") == before
+        assert models_repo() == "someone/sokil"
+        assert isolated_environment.read_text().startswith("# a comment to keep\n")
+
+    def test_builds_of_the_previous_weights_are_removed(self, pin):
+        result = pin("--weights", f"shuttle={pin.weights}")
+
+        assert "removed the hailo8 build" in result.output
+        with pytest.raises(ModelResolutionError, match="no hailo8 build"):
+            model_spec("shuttle", "hailo8")
+
+    def test_the_same_weights_keep_their_builds(self, pin):
+        pin.weights.write_bytes(SHUTTLE_BYTES)
+        pin("--weights", f"shuttle={pin.weights}")
+
+        assert model_spec("shuttle", "hailo8").sha256 == HAILO_SHA

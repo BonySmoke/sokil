@@ -332,20 +332,6 @@ def models_path(
         raise typer.Exit(code=1)
 
 
-def _format_expects(expects: dict, indent: str) -> list[str]:
-    """Render the expects block back out in the manifest's own style."""
-    lines = []
-    for key, value in expects.items():
-        if isinstance(value, bool):
-            rendered = "true" if value else "false"
-        elif isinstance(value, (list, tuple)):
-            rendered = "[" + ", ".join(str(item) for item in value) + "]"
-        else:
-            rendered = str(value)
-        lines.append(f"{indent}{key}: {rendered}")
-    return lines
-
-
 @models_app.command("pin")
 def models_pin(
     tag: Annotated[
@@ -365,30 +351,27 @@ def models_pin(
             "hashing local files"
         ),
     ] = False,
-    version: Annotated[
-        str | None,
-        typer.Option(
-            help="Version label (defaults to the tag without a leading 'models-')"
-        ),
-    ] = None,
     verbose: Annotated[bool, typer.Option(help="Enable debug logging")] = False,
 ):
     """
-    Print the manifest entries for a new set of weights.
+    Pin a published set of weights in sokil/models.yaml.
 
-    Paste the output into sokil/models.yaml — keeping its comments — and commit
-    it in the same change that publishes the release. Hashing the local files is
+    Models without new weights keep their entry. Hashing the local files is
     preferred over --from-release: it needs no network, and it pins the bytes
     you actually published rather than what a server reports about them.
     """
     from pathlib import Path
 
     from sokil.archive import sha256
-    from sokil.settings import model_names, model_spec, release_asset_digests
+    from sokil.settings import (
+        manifest,
+        model_names,
+        model_spec,
+        pin_models,
+        release_asset_digests,
+    )
 
     configure_logging(verbose)
-
-    label = version or tag.removeprefix("models-")
 
     paths = {}
     if from_release:
@@ -398,7 +381,7 @@ def models_pin(
     else:
         if not weights:
             raise typer.BadParameter(
-                "Pass --weights model=path for every model, or --from-release"
+                "Pass --weights model=path for each new model, or --from-release"
             )
         digests = {}
         for pair in weights:
@@ -411,22 +394,14 @@ def models_pin(
             digests[model_spec(name.strip(), ModelFormat.PT).asset] = sha256(path)
             paths[name.strip()] = path
 
-    typer.echo("models:")
-    exit_code = 0
+    entries = {}
     for name in model_names():
         spec = model_spec(name, ModelFormat.PT)
         digest = digests.get(spec.asset)
         if digest is None:
-            typer.echo(f"  # {name}: no checksum for {spec.asset}", err=True)
-            exit_code = 1
+            typer.echo(f"{name}: no new weights, still {spec.release_tag}")
             continue
 
-        typer.echo(f"  {name}:")
-        # quoted: an unquoted date is YAML for datetime.date, not a string
-        typer.echo(f'    version: "{label}"')
-        typer.echo(f"    release_tag: {tag}")
-        typer.echo(f"    asset: {spec.asset}")
-        typer.echo(f'    sha256: "{digest}"')
         expects = dict(spec.expects)
         if name in paths:
             # Stacking belongs to these weights, not to the previous release:
@@ -440,13 +415,27 @@ def models_pin(
                 expects["frame_spacing_ms"] = spacing.eval_ms
                 if spacing.train_range_ms is not None:
                     expects["frame_spacing_range_ms"] = list(spacing.train_range_ms)
-        if expects:
-            typer.echo("    expects:")
-            for line in _format_expects(expects, "      "):
-                typer.echo(line)
 
-    if exit_code:
-        raise typer.Exit(code=exit_code)
+        entries[name] = {"release_tag": tag, "asset": spec.asset, "sha256": digest}
+        if expects:
+            entries[name]["expects"] = expects
+
+        # accelerator builds are of particular weights, so they go with the old
+        formats = manifest()["models"][name].get("formats") or {}
+        if digest == spec.sha256 and formats:
+            entries[name]["formats"] = formats
+        elif formats:
+            typer.echo(
+                f"{name}: removed the {', '.join(formats)} build of the previous "
+                "weights; build and publish it again"
+            )
+
+    if not entries:
+        typer.echo(f"Release {tag} holds no weights to pin", err=True)
+        raise typer.Exit(code=1)
+
+    path = pin_models(entries)
+    typer.echo(f"Pinned {', '.join(entries)} to {tag} in {path}")
 
 
 @models_app.command("publish")
@@ -481,7 +470,9 @@ def models_publish(
     configure_logging(verbose)
 
     if format == ModelFormat.PT:
-        raise typer.BadParameter("The weights are published by make models-release")
+        raise typer.BadParameter(
+            "Only builds of the weights are published here, e.g. hailo8"
+        )
 
     builds = []
     for pair in model:
